@@ -56,7 +56,7 @@ def fetch(token: str | None) -> dict:
         {"start": w["contributionDays"][0]["date"], "count": sum(d["contributionCount"] for d in w["contributionDays"])}
         for w in cc["contributionCalendar"]["weeks"]
     ]
-    repos = [r for r in _req(f"{API}/users/{USER}/repos?per_page=100&sort=pushed", token) if not r["fork"] and not r["archived"]]
+    repos = [r for r in _req(f"{API}/users/{USER}/repos?per_page=100&sort=pushed", token) if not r["fork"] and not r["archived"] and r["name"] != USER]
     events = []
     for r in repos:
         rels = _req(f"{API}/repos/{USER}/{r['name']}/releases?per_page=3", token)
