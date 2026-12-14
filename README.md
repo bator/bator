@@ -8,7 +8,7 @@
 
 ### 🚏 Departures
 
-<a href="https://github.com/bator?tab=repositories"><img src="assets/departures.svg" width="100%" alt="Latest releases and pushes of public repositories"></a>
+<a href="https://github.com/bator?tab=repositories"><img src="assets/departures.svg" width="100%" alt="Departure board: latest release or commit of each public repository"></a>
 
 ### 🛤️ Lines
 
@@ -16,4 +16,4 @@
 - 🗺️ **[dawarich-custom](https://github.com/bator/dawarich-custom)** · Dawarich add-on: matches GPS tracks to Hungarian public transport rides (GTFS)
 - 📡 **[esp32-gps-logger](https://github.com/bator/esp32-gps-logger)** · ESP32 GPX track logger feeding Dawarich
 
-<sub>The tram line and the departure board are rebuilt daily by a GitHub Action from the GitHub API.</sub>
+<sub>The tram line and the departure board are rebuilt hourly by a GitHub Action from the GitHub API.</sub>

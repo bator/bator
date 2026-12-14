@@ -19,10 +19,12 @@ import os
 import urllib.request
 from pathlib import Path
 from xml.sax.saxutils import escape
+from zoneinfo import ZoneInfo
 
 USER = "bator"
 DISPLAY_NAME = "crusand"
 API = "https://api.github.com"
+TZ = ZoneInfo("Europe/Budapest")
 
 # palette
 BG = "#0f1722"
@@ -57,18 +59,23 @@ def fetch(token: str | None) -> dict:
         for w in cc["contributionCalendar"]["weeks"]
     ]
     repos = [r for r in _req(f"{API}/users/{USER}/repos?per_page=100&sort=pushed", token) if not r["fork"] and not r["archived"] and r["name"] != USER]
-    events = []
+    board = []
     for r in repos:
-        rels = _req(f"{API}/repos/{USER}/{r['name']}/releases?per_page=3", token)
-        for rel in rels:
-            if not rel["draft"]:
-                events.append({"kind": "release", "label": rel["tag_name"], "repo": r["name"], "at": rel["published_at"]})
-        events.append({"kind": "push", "label": "push", "repo": r["name"], "at": r["pushed_at"]})
+        rels = [x for x in _req(f"{API}/repos/{USER}/{r['name']}/releases?per_page=20", token) if not x["draft"]]
+        stable = next((x for x in rels if not x["prerelease"]), None)
+        pre = next((x for x in rels if x["prerelease"]), None)
+        head = _req(f"{API}/repos/{USER}/{r['name']}/commits?per_page=1&sha={r['default_branch']}", token)[0]
+        board.append({
+            "repo": r["name"],
+            "stable": {"tag": stable["tag_name"], "at": stable["published_at"]} if stable else None,
+            "pre": {"tag": pre["tag_name"], "at": pre["published_at"]} if pre else None,
+            "head": {"sha": head["sha"][:7], "at": head["commit"]["committer"]["date"]},
+        })
     return {
         "total": cc["contributionCalendar"]["totalContributions"],
         "private": cc["restrictedContributionsCount"],
         "weeks": weeks,
-        "events": events,
+        "board": board,
         "generated": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
     }
 
@@ -83,17 +90,6 @@ def num(n: int) -> str:
 def mix(a: str, b: str, t: float) -> str:
     a_, b_ = [int(a[i:i + 2], 16) for i in (1, 3, 5)], [int(b[i:i + 2], 16) for i in (1, 3, 5)]
     return "#" + "".join(f"{round(x + (y - x) * t):02x}" for x, y in zip(a_, b_))
-
-
-def ago(iso: str, now: dt.datetime) -> str:
-    d = now - dt.datetime.fromisoformat(iso.replace("Z", "+00:00"))
-    m = int(d.total_seconds() // 60)
-    if m < 60:
-        return f"{max(m, 1)} min"
-    if m < 60 * 24:
-        return f"{m // 60} h"
-    days = m // (60 * 24)
-    return f"{days} day" if days == 1 else f"{days} days"
 
 
 # ------------------------------------------------------------------------- banner
@@ -255,44 +251,93 @@ def tram_line(data: dict) -> str:
 
 # --------------------------------------------------------------------- departures
 
-def departures(data: dict, rows: int = 5) -> str:
-    now = dt.datetime.fromisoformat(data["generated"])
-    ev = sorted(data["events"], key=lambda e: e["at"], reverse=True)
-    # one row per repo+kind, newest first
-    seen, picked = set(), []
-    for e in ev:
-        key = (e["repo"], e["kind"])
-        if key in seen:
-            continue
-        seen.add(key)
-        picked.append(e)
-        if len(picked) == rows:
-            break
+def _local(iso: str) -> dt.datetime:
+    return dt.datetime.fromisoformat(iso.replace("Z", "+00:00")).astimezone(TZ)
 
+
+def board_rows(data: dict) -> list[dict]:
+    """One row per repo: when, where, which version, and what state it is in."""
+    slack = dt.timedelta(minutes=15)   # release jobs may commit just after tagging
+    rows = []
+    for b in data["board"]:
+        head_at = _local(b["head"]["at"])
+        st, pre = b.get("stable"), b.get("pre")
+        st_at = _local(st["at"]) if st else None
+        pre_at = _local(pre["at"]) if pre else None
+        if pre and (not st_at or pre_at > st_at) and head_at <= pre_at + slack:
+            row = ("BOARDING", pre["tag"].split("-")[0], pre_at)
+        elif st and head_at <= st_at + slack:
+            row = ("DEPARTED", st["tag"], st_at)
+        else:
+            row = ("EN ROUTE", b["head"]["sha"], head_at)
+        rows.append({"repo": b["repo"], "status": row[0], "flight": row[1], "at": row[2]})
+    return sorted(rows, key=lambda r: r["at"], reverse=True)
+
+
+FLAP_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-:"
+STATUS_INK = {"DEPARTED": "#4ade80", "BOARDING": AMBER, "EN ROUTE": "#7cc4ff"}
+
+
+def departures(data: dict) -> str:
+    """Split-flap departure board: every character is a flap that spins once on load."""
+    import random
+    rnd = random.Random(json.dumps(data["board"], sort_keys=True))   # same SVG for the same data
+    now = dt.datetime.fromisoformat(data["generated"]).astimezone(TZ)
+    rows = board_rows(data)
+
+    cw, ch, gap = 17, 30, 2                          # flap size
+    step = cw + gap
+    cols = [("TIME", 6), ("DESTINATION", 19), ("FLIGHT", 8), ("REMARKS", 8)]
+    col_gap = 16
+    x0, top, row_h = 26, 54, ch + 10
+    xs, x = [], x0
+    for _, n in cols:
+        xs.append(x)
+        x += n * step + col_gap
     w = 880
-    row_h = 38
-    top = 70
-    h = top + row_h * len(picked) + 22
-    cols = (40, 210, 720)
-    out = []
-    for i, e in enumerate(picked):
-        y = top + i * row_h
-        fill = AMBER if e["kind"] == "release" else "#c9d2dd"
-        badge_w = 12 + 9.6 * len(e["label"])
-        out.append(
-            f'<rect x="{cols[0]}" y="{y - 4}" width="{w - 80}" height="{row_h - 6}" rx="6" fill="{BG_2 if i % 2 == 0 else BG}"/>'
-            f'<rect x="{cols[0] + 10}" y="{y + 3}" width="{badge_w:.0f}" height="20" rx="4" fill="{fill}"/>'
-            f'<text x="{cols[0] + 16}" y="{y + 18}" font-family="{MONO}" font-size="14" font-weight="700" fill="{BG}">{escape(e["label"])}</text>'
-            f'<text x="{cols[1]}" y="{y + 18}" font-family="{MONO}" font-size="16" fill="{AMBER}">{escape(e["repo"])}</text>'
-            f'<text x="{w - 56}" y="{y + 18}" text-anchor="end" font-family="{MONO}" font-size="15" fill="{AMBER}">{ago(e["at"], now)}</text>'
-        )
+    h = top + row_h * len(rows) + 14
+
+    flaps = []
+    for ri, r in enumerate(rows):
+        when = r["at"].strftime("%H:%M") if r["at"].date() == now.date() else r["at"].strftime("%d %b").upper()
+        cells = [when, r["repo"].upper(), r["flight"].upper(), r["status"]]
+        inks = [INK, INK, AMBER, STATUS_INK[r["status"]]]
+        y = top + ri * row_h
+        for ci, (text, ink) in enumerate(zip(cells, inks)):
+            n = cols[ci][1]
+            text = text[:n].ljust(n)
+            for k, c in enumerate(text):
+                cx = xs[ci] + k * step
+                spins = rnd.randint(4, 9)
+                strip = [rnd.choice(FLAP_CHARS) for _ in range(spins)] + [c]
+                delay = 0.15 + ri * 0.12 + (ci * 4 + k) * 0.025
+                glyphs = "".join(
+                    f'<text x="{cw / 2}" y="{(i + 1) * ch - 8}" text-anchor="middle">{escape(g) if g != " " else ""}</text>'
+                    for i, g in enumerate(strip)
+                )
+                flaps.append(
+                    f'<rect x="{cx}" y="{y}" width="{cw}" height="{ch}" rx="2.5" fill="url(#flap)"/>'
+                    f'<svg x="{cx}" y="{y}" width="{cw}" height="{ch}" fill="{ink}">'
+                    f'<g>{glyphs}<animateTransform attributeName="transform" type="translate" calcMode="discrete" '
+                    f'values="{";".join(f"0 {-i * ch}" for i in range(spins + 1))}" '
+                    f'begin="{delay:.2f}s" dur="{0.07 * (spins + 1):.2f}s" fill="freeze"/></g></svg>'
+                    f'<rect x="{cx}" y="{y + ch / 2 - 0.6}" width="{cw}" height="1.2" fill="#05070a"/>'
+                )
+    heads = "".join(
+        f'<text x="{xs[i]}" y="38" font-family="{FONT}" font-size="11" font-weight="700" letter-spacing="1.6" fill="{MUTED}">{name}</text>'
+        for i, (name, _) in enumerate(cols)
+    )
     return f"""<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}">
+  <style>.f text{{font-family:{MONO};font-size:19px;font-weight:700}}</style>
+  <defs>
+    <linearGradient id="flap" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#262b33"/><stop offset=".5" stop-color="#1c2027"/>
+      <stop offset=".5" stop-color="#16191f"/><stop offset="1" stop-color="#20242b"/>
+    </linearGradient>
+  </defs>
   <rect width="{w}" height="{h}" rx="14" fill="#0b0f14"/>
-  <text x="{cols[0] + 10}" y="40" font-family="{FONT}" font-size="12" font-weight="700" letter-spacing="1.5" fill="{MUTED}">LINE</text>
-  <text x="{cols[1]}" y="40" font-family="{FONT}" font-size="12" font-weight="700" letter-spacing="1.5" fill="{MUTED}">DESTINATION</text>
-  <text x="{w - 56}" y="40" text-anchor="end" font-family="{FONT}" font-size="12" font-weight="700" letter-spacing="1.5" fill="{MUTED}">DEPARTED</text>
-  <circle cx="{w - 40}" cy="36" r="4" fill="{AMBER}"><animate attributeName="opacity" values="1;.2;1" dur="1.6s" repeatCount="indefinite"/></circle>
-  {''.join(out)}
+  {heads}
+  <g class="f">{''.join(flaps)}</g>
 </svg>
 """
 
